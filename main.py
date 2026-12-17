@@ -34,6 +34,7 @@ SET_FIX, SET_CELL = 0.42, 0.47         # frontier mode: fixed + per cell
 BIT_FIX, BIT_BIT = 1.2, 0.0003         # bitset mode: fixed + per bit of span
 HYST = 1.3                             # switch only when this much cheaper
 STEP_MIN = 256                         # smallest window step, in bits
+CHECK_MASK = 7                         # sets -> bits test every 8th level
 
 
 def transpose(block, w):
@@ -108,40 +109,66 @@ def solve(block):
     # smallest layer for which a bitset can beat the frontier at all
     kmin = (BIT_FIX + BIT_BIT * 4 * w - SET_FIX) / SET_CELL * HYST
     while True:
-        if la > lb:
-            ma, ca, pa, da, ba, oa, la, mb, cb, pb, db, bb, ob, lb = \
-                mb, cb, pb, db, bb, ob, lb, ma, ca, pa, da, ba, oa, la
-        if not ma:
-            # ---------------- frontier mode
-            nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
-                   if g[v] and v not in pa}
-            if not nxt:
-                return -1
-            if not mb:
+        if not (ma or mb):
+            # ---------------- fast path: both sides are frontier sets, so the
+            # cheaper side is simply the smaller layer
+            while True:
+                if len(ca) > len(cb):
+                    ca, pa, da, cb, pb, db = cb, pb, db, ca, pa, da
+                nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
+                       if g[v] and v not in pa}
+                if not nxt:
+                    return -1
                 if not nxt.isdisjoint(cb):
                     return da + db + 1
-            elif (ip - bb - min(nxt) >= 0 and ip - bb - max(nxt) < cb.bit_length()
-                  and any((cb >> p) & 1 for p in map((ip - bb).__sub__, nxt) if p >= 0)):
-                return da + db + 1
-            pa = ca
-            ca = nxt
-            da += 1
-            k = len(nxt)
-            la = SET_FIX + SET_CELL * k
-            if k > kmin:
-                span = max(nxt) - min(nxt) + 4 * w
-                if (BIT_FIX + BIT_BIT * span) * HYST < la:
-                    if grid is None:
-                        grid = Grid(g, w)
-                        step = grid.step
-                        low_guard = (1 << (w + 1)) - 1          # a >> w would drop these
-                        up_guard = (1 << (w + 1 + step)) - 1    # empty: raise the base
-                    ma = True
-                    ba = grid.base_for(ip - max(nxt))
-                    oa = grid.shifted(ba)
-                    ca = grid.to_bits(ca, ba)
-                    pa = grid.to_bits(pa, ba) if pa else 0
-                    la = BIT_FIX + BIT_BIT * (ca.bit_length() + w)
+                pa = ca
+                ca = nxt
+                da += 1
+                # every 8th level: would a bitset window be cheaper?
+                if not da & CHECK_MASK and len(nxt) > kmin and \
+                        (BIT_FIX + BIT_BIT * (max(nxt) - min(nxt) + 4 * w)) * HYST \
+                        < SET_FIX + SET_CELL * len(nxt):
+                    break
+            lb = SET_FIX + SET_CELL * len(cb)
+            to_bits = True
+        else:
+            if la > lb:
+                ma, ca, pa, da, ba, oa, la, mb, cb, pb, db, bb, ob, lb = \
+                    mb, cb, pb, db, bb, ob, lb, ma, ca, pa, da, ba, oa, la
+            to_bits = False
+        if not ma:
+            # ---------------- frontier mode
+            if not to_bits:
+                nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
+                       if g[v] and v not in pa}
+                if not nxt:
+                    return -1
+                if not mb:
+                    if not nxt.isdisjoint(cb):
+                        return da + db + 1
+                elif (ip - bb - min(nxt) >= 0 and ip - bb - max(nxt) < cb.bit_length()
+                      and any((cb >> p) & 1 for p in map((ip - bb).__sub__, nxt) if p >= 0)):
+                    return da + db + 1
+                pa = ca
+                ca = nxt
+                da += 1
+                k = len(nxt)
+                la = SET_FIX + SET_CELL * k
+                to_bits = k > kmin and \
+                    (BIT_FIX + BIT_BIT * (max(nxt) - min(nxt) + 4 * w)) * HYST < la
+            if to_bits:
+                # side A turns into a bitset window over its layer
+                if grid is None:
+                    grid = Grid(g, w)
+                    step = grid.step
+                    low_guard = (1 << (w + 1)) - 1          # a >> w would drop these
+                    up_guard = (1 << (w + 1 + step)) - 1    # empty: raise the base
+                ma = True
+                ba = grid.base_for(ip - max(ca))
+                oa = grid.shifted(ba)
+                ca = grid.to_bits(ca, ba)
+                pa = grid.to_bits(pa, ba) if pa else 0
+                la = BIT_FIX + BIT_BIT * (ca.bit_length() + w)
         else:
             # ---------------- window bitset mode
             a = ca

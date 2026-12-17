@@ -64,10 +64,11 @@ def main():
 # small grids; STEP_MIN=1 makes the bitset window rebase every few levels
 KNOBS = [
     dict(BIT_FIX=1e9),                                   # frontier sets only
+    dict(CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1),
     dict(BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9),         # bitsets only
     dict(BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1),
-    dict(BIT_FIX=0.1, BIT_BIT=0.01, HYST=1.0, STEP_MIN=1),   # flips often
-    dict(BIT_FIX=0.3, BIT_BIT=0.003, HYST=1.0, STEP_MIN=1),
+    dict(CHECK_MASK=0, BIT_FIX=0.1, BIT_BIT=0.01, HYST=1.0, STEP_MIN=1),   # flips often
+    dict(CHECK_MASK=0, BIT_FIX=0.3, BIT_BIT=0.003, HYST=1.0, STEP_MIN=1),
     dict(SET_CELL=2.0, HYST=1.0, STEP_MIN=1),
 ]
 
