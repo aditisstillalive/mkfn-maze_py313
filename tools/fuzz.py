@@ -98,6 +98,12 @@ KNOBS = [
     dict(SET_CELL=2.0, HYST=1.0, STEP_MIN=1),
     dict(CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1, BATCH=1),
     dict(CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1, BATCH=5, BATCH_COST=1e9),
+    # the sheared layout, both mirrors, each mode
+    dict(SHEAR_FORCE=False),
+    dict(SHEAR_FORCE=True),
+    dict(SHEAR_FORCE=False, BIT_FIX=1e9),
+    dict(SHEAR_FORCE=True, CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1),
+    dict(SHEAR_FORCE=False, CHECK_MASK=0, BIT_FIX=0.1, BIT_BIT=0.01, HYST=1.0, STEP_MIN=1),
 ]
 
 

@@ -43,6 +43,11 @@ BATCH, BATCH_COST = 16, 4.0            # bitset levels a batch, when a level is 
 JUMP_MEET = 16                         # corridor jumps only against a layer this small
 WIN_GROW = 1                           # a refreshed window holds this many spans more
 DOWN_SHIFT = 5                         # lower a base by span/2**(DOWN_SHIFT-3) at least
+# shear a maze (see sheared) of at least this many cells, at most this share
+# of walls, with S and E apart by at least 1/SHEAR_APART of each side
+SHEAR_CELLS, SHEAR_WALLS, SHEAR_APART = 20000, 0.3, 3
+SHEAR_RUNS = 0.03                      # ... and at most this share of cells in 12-wall runs
+SHEAR_FORCE = None                     # tests only: True/False forces a mirror choice
 
 
 def transpose(block, w):
@@ -98,13 +103,15 @@ class Grid:
         return set(out)
 
 
-def corridor(g, w, u, d):
+def corridor(g, h, w, u, d):
     """Length m of the straight one-cell corridor leaving cell u in direction d.
 
     The cells c_j = u + j*d for j = 1..m are open, and c_1..c_{m-1} have no
     open side neighbour, so if u (a layer on its own, with c_1 its only way
     on) is layer k, then c_j alone is layer k+j for every j <= m. Found with
-    C-level find/rfind over the open map and strided slices of it."""
+    C-level find/rfind over the open map and strided slices of it. The grid's
+    neighbour offsets are h and w (h < w); the sides of a move along one are
+    the other."""
     v = u + d
     if d == 1:
         end = g.find(0, v)                            # first wall to the right
@@ -124,25 +131,80 @@ def corridor(g, w, u, d):
         i = g.rfind(1, (u - m) + 1 + w, u + w)
         if i >= 0:
             m = u + w - i
-    elif d == w:
-        m = g[v::w].find(0)                           # cells v, v+w, ... open
-        i = g[v - 1:v - 1 + (m - 1) * w:w].find(1)
+    elif d > 0:
+        e = h if d == w else w                        # the side offset
+        m = g[v::d].find(0)                           # cells v, v+d, ... open
+        i = g[v - e:v - e + (m - 1) * d:d].find(1)
         if i >= 0:
             m = i + 1
-        i = g[v + 1:v + 1 + (m - 1) * w:w].find(1)
+        i = g[v + e:v + e + (m - 1) * d:d].find(1)
         if i >= 0:
             m = i + 1
     else:
-        m = g[v::d].find(0)                           # cells v, v-w, ... open
+        e = h if d == -w else w
+        m = g[v::d].find(0)                           # cells v, v+d, ... open
         lo = u + (m - 1) * d                          # c_{m-1}
-        i = g[lo - 1:v:w].rfind(1)
+        i = g[lo - e:v - e + 1:-d].rfind(1)
         if i >= 0:
             m = m - 1 - i
             lo = u + (m - 1) * d
-        i = g[lo + 1:v + 2:w].rfind(1)
+        i = g[lo + e:v + e + 1:-d].rfind(1)
         if i >= 0:
             m = m - 1 - i
     return m
+
+
+def sheared(block, w, mirror):
+    """The open map with cell (r, c) at X*(r + c) + c (X = C + 1), plus zero
+    padding: a layer along an anti-diagonal (r + c fixed), the shape of a
+    BFS layer in open ground from a corner, becomes one run of bits. Moves
+    are +-X (a row) and +-(X + 1) (a column). `mirror` flips the columns
+    first, for a layer along a diagonal (r - c fixed). Returns the map and
+    the function from a block index to a map index."""
+    C = w - 1
+    R = len(block) // w
+    X = C + 1
+    pad = X + 1
+    buf = bytearray(pad + (R + C - 1) * X + pad + 1)
+    t = block.translate(OPEN)
+    for c in range(C):
+        col = t[(C - 1 - c if mirror else c)::w]      # R cells, top to bottom
+        start = pad + c * (X + 1)
+        buf[start:start + R * X:X] = col
+
+    def where(i):
+        r, c = divmod(i, w)
+        if mirror:
+            c = C - 1 - c
+        return pad + (r + c) * X + c
+    return bytes(buf), where
+
+
+def shear_plan(block, w):
+    """None for the row-major layout, else whether to mirror the sheared one:
+    shear a big, mostly open maze whose S and E lie far apart along both
+    axes, where BFS layers run along the diagonal between them."""
+    if SHEAR_FORCE is not None:
+        return SHEAR_FORCE
+    C = w - 1
+    R = len(block) // w
+    # the share of walls, from every 17th byte (a prime stride: no aliasing
+    # with a lattice's period)
+    if R * C < SHEAR_CELLS or block[::17].count(b'#') * 17 > SHEAR_WALLS * R * C:
+        return None
+    rs, cs = divmod(block.find(b'S'), w)
+    re, ce = divmod(block.find(b'E'), w)
+    if abs(rs - re) * SHEAR_APART < R or abs(cs - ce) * SHEAR_APART < C:
+        return None
+    # long straight walls (a serpentine's) steer layers along corridors, not
+    # along the diagonal: count runs of 12 walls in every row and in 64
+    # columns spread pseudo-randomly
+    run = b'#' * 12
+    k = min(C, 64)
+    cols = sum(block[i * 7919 % C::w].count(run) for i in range(k)) * C // k
+    if 12 * (block.count(run) + cols) > SHEAR_RUNS * R * C:
+        return None
+    return (rs < re) != (cs < ce)
 
 
 def solve(block):
@@ -150,15 +212,27 @@ def solve(block):
     if w - 1 > len(block) // w:
         block = transpose(block, w)
         w = block.find(b'\n') + 1
-    g = bytes(w) + block.translate(OPEN) + bytes(w)
+    mirror = shear_plan(block, w)
+    if mirror is None:
+        # row-major: moves are +-1 and +-w
+        h = 1
+        g = bytes(w) + block.translate(OPEN) + bytes(w)
+        s = block.find(b'S') + w
+        e = block.find(b'E') + w
+    else:
+        g, where = sheared(block, w, mirror)
+        h = w                        # X = C + 1: moves are +-X and +-(X + 1)
+        w = h + 1
+        s = where(block.find(b'S'))
+        e = where(block.find(b'E'))
     n = len(g)
     ip = n - 1                       # cell v <-> bit position ip - v
     # side A / side B: mode (True = bits), layer, previous layer, depth,
     # base (bits mode), the open map's bits [base, top) and that top (bits
     # mode), cost of its next level
     ma = mb = False
-    ca = {block.find(b'S') + w}
-    cb = {block.find(b'E') + w}
+    ca = {s}
+    cb = {e}
     pa = set()
     pb = set()
     da = db = 0
@@ -179,11 +253,11 @@ def solve(block):
                 if len(ca) == 1:
                     for u in ca:
                         pass
-                    nx = [v for v in (u + 1, u - 1, u + w, u - w) if g[v] and v not in pa]
+                    nx = [v for v in (u + h, u - h, u + w, u - w) if g[v] and v not in pa]
                     if len(nx) == 1 and len(cb) <= JUMP_MEET:
                         # a one-cell corridor: jump along it, m layers at once
                         d = nx[0] - u
-                        m = corridor(g, w, u, d)
+                        m = corridor(g, h, w, u, d)
                         hit = 0                           # first step onto B's layer
                         for c in cb:
                             t = c - u
@@ -197,7 +271,7 @@ def solve(block):
                         continue
                     nxt = set(nx)
                 else:
-                    nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
+                    nxt = {v for u in ca for v in (u + h, u - h, u + w, u - w)
                            if g[v] and v not in pa}
                 if not nxt:
                     return -1
@@ -221,7 +295,7 @@ def solve(block):
         if not ma:
             # ---------------- frontier mode
             if not to_bits:
-                nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
+                nxt = {v for u in ca for v in (u + h, u - h, u + w, u - w)
                        if g[v] and v not in pa}
                 if not nxt:
                     return -1
@@ -273,7 +347,7 @@ def solve(block):
             if ba + reach + w > ta:
                 oa, ta = grid.window(ba, ba + reach + slack + reach * WIN_GROW)
             for _ in range(nlev):
-                nb = ((a << 1) | (a >> 1) | (a << w) | (a >> w)) & oa
+                nb = ((a << h) | (a >> h) | (a << w) | (a >> w)) & oa
                 nxt = nb ^ (nb & p)
                 if not nxt:
                     return -1
