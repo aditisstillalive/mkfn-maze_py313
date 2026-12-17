@@ -11,28 +11,52 @@ path from `S` to `E` (or `-1`) to `/output/<id>.out`. Standard library only.
 
 ## How it works
 
-`main.py` runs a **bidirectional, level-synchronous BFS** whose levels run in
-C, not in per-cell Python bytecode. Each level uses one of two modes:
+`main.py` runs a **bidirectional BFS over exact BFS layers**. Each level runs
+in C, not in per-cell Python bytecode.
 
-| mode | state | cost per level | wins on |
+**Layers, not a visited map.** The grid graph is bipartite, so layer k+1 is
+exactly the open neighbours of layer k minus layer k−1. Each side keeps only
+its last two layers. The first time a new layer of one side meets the other
+side's current layer, the two depths add up to the shortest path. An empty
+layer means `-1`.
+
+**Two representations per side**, chosen from a measured cost model with hysteresis:
+
+| mode | layer held as | cost per level | wins on |
 |---|---|---|---|
-| bitset | whole grid as one Python `int`, one bit per cell | ~0.2 ns × grid cells | wide frontiers: open grids, random walls, many equal paths |
-| frontier | `set` of cell numbers + `bytearray` of open cells | ~0.5 µs × frontier cells | narrow frontiers: corridors, perfect mazes |
+| frontier | `set` of cell numbers, checked against a `bytes` open map | ~0.42 + 0.47·k µs (k cells) | a few cells: perfect mazes, looped mazes |
+| window bitset | Python `int` over bits `[base, …)` of the grid | ~1.0 µs + 0.3 ns × span | wide layers (open, random walls) and short spans (corridors 2+ cells wide) |
 
-The mode switches when the smaller frontier crosses `n/2048` cells, with
-4× hysteresis. Each switch is O(n) in C (`int(bytes, 2)` / `format(x, 'b')`).
+- **Corridor jumps:** a one-cell layer with a single way on is a one-cell
+  corridor. `bytes.find`/`rfind` and strided slices of the open map find
+  the next turn or side opening, so the search advances m layers in one step.
+  A 150,000-move width-1 serpentine takes ~4 ms.
+- **Batched windows:** bitset levels run 16 at a time against the other
+  side's aligned layer. The window base follows the layer, and the open
+  map's window comes from one `int.from_bytes` over a slice of the packed map.
+- **Layouts:** a maze block keeps its LF line ends, so it is already a grid
+  of stride `C+1` (the LF column stops row wrap). Wide mazes are transposed.
+  A big, mostly open maze with S and E far apart on a diagonal is **sheared
+  45°**, cell `(r, c)` → `(r+c)·X + c`, so that diagonal BFS layers become
+  runs of bits. That takes a 632×632 open grid from 110 ms to 10 ms. The
+  choice uses a sampled wall share, the S/E placement, and a long-wall-run
+  test that keeps serpentines row-major.
 
-Each maze block keeps its LF line ends, so it is already a grid of stride
-`C+1`: the LF column stops moves from wrapping. One zero row above and one below
-keep every neighbour index in range. The grid graph is bipartite, so a
-frontier never touches itself. Each frontier stays "open" until it is
-expanded, and touching the other side's frontier means the searches have met.
+## Verification
+
+- `tools/fuzz.py`: about 30,000 random, bottleneck, perfect and serpentine
+  mazes, each solved under 14 settings (forced sets, forced bitsets, constant
+  switching, tiny windows, both shear mirrors) and compared with `tools/ref.py`.
+  Planted bugs in the rebasing, meeting and corridor-jump code are all caught.
+- `tools/bench.py` on the public examples, on packs from `tools/gen.py` (the
+  RULES' ten hidden categories), and on the largest allowed shapes (400k
+  cells, sides up to 2,000). The worst run uses under 0.2 s of CPU and 32 MB.
 
 ## Tools
 
 - `tools/ref.py`: independent checker (plain BFS over `(row, col)` with bounds checks).
 - `tools/gen.py`: test packs shaped like the RULES' ten hidden categories.
-- `tools/fuzz.py`: random and bottleneck mazes, checked at several mode-switch thresholds.
+- `tools/fuzz.py`: random, bottleneck, perfect and serpentine mazes, each solved under every forced mode and layout.
 - `tools/bench.py`: runs the entry the way the grader does (`python3.13 -P -s main.py`), checks it and reports CPU time.
 
 ## License

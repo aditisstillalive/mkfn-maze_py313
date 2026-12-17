@@ -20,11 +20,14 @@ Python bytecode beyond one set comprehension):
     walls) and for short spans (a corridor a few cells wide). Levels run in
     batches; the base follows the layer, and the open map's matching window
     is one int.from_bytes over a slice of the map packed into bytes.
-* Layout: a maze block keeps its LF line ends, so it is a grid of stride C+1
-  whose LF column stops a move from wrapping; one zero row above and below
-  keeps every neighbour inside the map. A maze wider than tall is transposed
-  first (the answer is unchanged), so a row is the short side and a layer
-  that sweeps along the long side spans few rows. Cell i is bit n-1-i.
+* Layouts: a maze block keeps its LF line ends, so it is a grid of stride
+  C+1 whose LF column stops a move from wrapping; one zero row above and
+  below keeps every neighbour inside the map. A maze wider than tall is
+  transposed first (the answer is unchanged), so a row is the short side
+  and a layer that sweeps along the long side spans few rows. A big, mostly
+  open maze with S and E far apart on a diagonal is sheared 45 degrees
+  instead (see sheared), so that its diagonal layers are runs of bits. The
+  solver only knows the two neighbour offsets h < w. Cell i is bit n-1-i.
 """
 from itertools import repeat
 from os import environ, listdir, path
