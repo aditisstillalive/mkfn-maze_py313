@@ -18,7 +18,33 @@ entry = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(entry)
 
 
+def corridor_maze(rng):
+    """One-cell corridors: small perfect mazes (some with loops, some without a
+    border) and serpentines, with S and E anywhere open, so corridor jumps run in
+    every direction and meet the other side mid-corridor."""
+    import gen
+    kind = rng.random()
+    if kind < 0.6:
+        g = gen.perfect(rng.randint(3, 31), rng.randint(3, 31), rng,
+                        loops=rng.choice([0, 0, 0.05, 0.2]), border=rng.random() < 0.5)
+    else:
+        g = gen.serpentine(rng.randint(2, 30), rng.randint(2, 30), rng.choice([1, 1, 2]), rng)
+        g = [['.' if ch in 'SE' else ch for ch in row] for row in g]
+    if rng.random() < 0.5:
+        g = [list(r) for r in zip(*g)]
+    if rng.random() < 0.5:
+        g = [row[::-1] for row in g[::-1]]
+    opens = [(r, c) for r in range(len(g)) for c in range(len(g[0])) if g[r][c] == '.']
+    if len(opens) < 2:
+        return maze(rng)
+    (a, b), (c, d) = rng.sample(opens, 2)
+    g[a][b], g[c][d] = 'S', 'E'
+    return [''.join(r) for r in g]
+
+
 def maze(rng):
+    if rng.random() < 0.35:
+        return corridor_maze(rng)
     R = rng.choice([1, 2, 3, rng.randint(1, 12), rng.randint(1, 60)])
     C = rng.choice([1, 2, 3, rng.randint(1, 12), rng.randint(1, 60)])
     if R * C < 2:
@@ -70,6 +96,8 @@ KNOBS = [
     dict(CHECK_MASK=0, BIT_FIX=0.1, BIT_BIT=0.01, HYST=1.0, STEP_MIN=1),   # flips often
     dict(CHECK_MASK=0, BIT_FIX=0.3, BIT_BIT=0.003, HYST=1.0, STEP_MIN=1),
     dict(SET_CELL=2.0, HYST=1.0, STEP_MIN=1),
+    dict(CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1, BATCH=1),
+    dict(CHECK_MASK=0, BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1, BATCH=5, BATCH_COST=1e9),
 ]
 
 

@@ -31,10 +31,12 @@ ONE = repeat(49)
 
 # cost model, in microseconds a level (measured on CPython 3.13)
 SET_FIX, SET_CELL = 0.42, 0.47         # frontier mode: fixed + per cell
-BIT_FIX, BIT_BIT = 1.2, 0.0003         # bitset mode: fixed + per bit of span
+BIT_FIX, BIT_BIT = 1.0, 0.0003         # bitset mode: fixed + per bit of span
 HYST = 1.3                             # switch only when this much cheaper
 STEP_MIN = 256                         # smallest window step, in bits
 CHECK_MASK = 7                         # sets -> bits test every 8th level
+BATCH, BATCH_COST = 16, 4.0            # bitset levels a batch, when a level is cheap
+JUMP_MEET = 16                         # corridor jumps only against a layer this small
 
 
 def transpose(block, w):
@@ -86,6 +88,53 @@ class Grid:
         return set(out)
 
 
+def corridor(g, w, u, d):
+    """Length m of the straight one-cell corridor leaving cell u in direction d.
+
+    The cells c_j = u + j*d for j = 1..m are open, and c_1..c_{m-1} have no
+    open side neighbour, so if u (a layer on its own, with c_1 its only way
+    on) is layer k, then c_j alone is layer k+j for every j <= m. Found with
+    C-level find/rfind over the open map and strided slices of it."""
+    v = u + d
+    if d == 1:
+        end = g.find(0, v)                            # first wall to the right
+        m = end - u - 1
+        i = g.find(1, v - w, end - 1 - w)            # side openings in c_1..c_{m-1}
+        if i >= 0:
+            m = i - u + w
+        i = g.find(1, v + w, (u + m) + w)
+        if i >= 0:
+            m = i - u - w
+    elif d == -1:
+        start = g.rfind(0, 0, v + 1)                  # first wall to the left
+        m = u - 1 - start
+        i = g.rfind(1, start + 2 - w, u - w)
+        if i >= 0:
+            m = u - w - i
+        i = g.rfind(1, (u - m) + 1 + w, u + w)
+        if i >= 0:
+            m = u + w - i
+    elif d == w:
+        m = g[v::w].find(0)                           # cells v, v+w, ... open
+        i = g[v - 1:v - 1 + (m - 1) * w:w].find(1)
+        if i >= 0:
+            m = i + 1
+        i = g[v + 1:v + 1 + (m - 1) * w:w].find(1)
+        if i >= 0:
+            m = i + 1
+    else:
+        m = g[v::d].find(0)                           # cells v, v-w, ... open
+        lo = u + (m - 1) * d                          # c_{m-1}
+        i = g[lo - 1:v:w].rfind(1)
+        if i >= 0:
+            m = m - 1 - i
+            lo = u + (m - 1) * d
+        i = g[lo + 1:v + 2:w].rfind(1)
+        if i >= 0:
+            m = m - 1 - i
+    return m
+
+
 def solve(block):
     w = block.find(b'\n') + 1
     if w - 1 > len(block) // w:
@@ -115,8 +164,29 @@ def solve(block):
             while True:
                 if len(ca) > len(cb):
                     ca, pa, da, cb, pb, db = cb, pb, db, ca, pa, da
-                nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
-                       if g[v] and v not in pa}
+                if len(ca) == 1:
+                    for u in ca:
+                        pass
+                    nx = [v for v in (u + 1, u - 1, u + w, u - w) if g[v] and v not in pa]
+                    if len(nx) == 1 and len(cb) <= JUMP_MEET:
+                        # a one-cell corridor: jump along it, m layers at once
+                        d = nx[0] - u
+                        m = corridor(g, w, u, d)
+                        hit = 0                           # first step onto B's layer
+                        for c in cb:
+                            t = c - u
+                            if not t % d and 0 < t // d <= m and (not hit or t // d < hit):
+                                hit = t // d
+                        if hit:
+                            return da + db + hit
+                        pa = {u + (m - 1) * d}
+                        ca = {u + m * d}
+                        da += m
+                        continue
+                    nxt = set(nx)
+                else:
+                    nxt = {v for u in ca for v in (u + 1, u - 1, u + w, u - w)
+                           if g[v] and v not in pa}
                 if not nxt:
                     return -1
                 if not nxt.isdisjoint(cb):
@@ -170,44 +240,56 @@ def solve(block):
                 pa = grid.to_bits(pa, ba) if pa else 0
                 la = BIT_FIX + BIT_BIT * (ca.bit_length() + w)
         else:
-            # ---------------- window bitset mode
+            # ---------------- window bitset mode, a batch of levels at a time
+            # (sides may be expanded in any order, so A runs on while B waits)
             a = ca
-            nb = ((a << 1) | (a >> 1) | (a << w) | (a >> w)) & oa
-            nxt = nb ^ (nb & pa)
-            if not nxt:
-                return -1
+            p = pa
+            nlev = BATCH if la < BATCH_COST else 1
+            # B's layer in A's window, or 0 when A cannot reach it this batch
+            reach = a.bit_length() + nlev * w
             if mb:
-                if ba <= bb:
-                    if bb < ba + nxt.bit_length() and (nxt >> (bb - ba)) & cb:
-                        return da + db + 1
-                elif ba < bb + cb.bit_length() and (cb >> (ba - bb)) & nxt:
+                if bb >= ba:
+                    bal = cb << (bb - ba) if bb - ba < reach else 0
+                else:
+                    bal = cb >> (ba - bb)
+            elif ip - ba - max(cb) < reach and ip - ba - min(cb) >= 0:
+                bal = grid.to_bits(cb, ba)
+            else:
+                bal = 0
+            for _ in range(nlev):
+                nb = ((a << 1) | (a >> 1) | (a << w) | (a >> w)) & oa
+                nxt = nb ^ (nb & p)
+                if not nxt:
+                    return -1
+                if nxt & bal:
                     return da + db + 1
-            elif (ip - ba - min(cb) >= 0 and ip - ba - max(cb) < nxt.bit_length()
-                  and any((nxt >> p) & 1 for p in map((ip - ba).__sub__, cb) if p >= 0)):
-                return da + db + 1
-            if nxt & low_guard and ba:
+                p = a
+                a = nxt
+                da += 1
+                if a & low_guard:          # next a >> w would leave the window
+                    break
+            if a & low_guard and ba:
                 nbase = ba - step if ba > step else 0
                 s = ba - nbase
-                nxt <<= s
                 a <<= s
+                p <<= s
                 ba = nbase
                 oa = grid.shifted(ba)
-            elif not nxt & up_guard:
-                low = (nxt & -nxt).bit_length() - 1
+            elif not a & up_guard:
+                low = (a & -a).bit_length() - 1
                 s = (ba + low - w - 1) // step * step - ba
-                nxt >>= s
                 a >>= s
+                p >>= s
                 ba += s
                 oa = grid.shifted(ba)
-            pa = a
-            ca = nxt
-            da += 1
-            la = BIT_FIX + BIT_BIT * (nxt.bit_length() + w)
-            k = nxt.bit_count()
+            ca = a
+            pa = p
+            la = BIT_FIX + BIT_BIT * (a.bit_length() + w)
+            k = a.bit_count()
             if (SET_FIX + SET_CELL * k) * HYST < la:
                 ma = False
-                ca = grid.to_cells(nxt, ba)
-                pa = grid.to_cells(a, ba) if a else set()
+                ca = grid.to_cells(a, ba)
+                pa = grid.to_cells(p, ba) if p else set()
                 la = SET_FIX + SET_CELL * k
 
 
