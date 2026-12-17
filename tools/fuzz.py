@@ -49,8 +49,8 @@ def main():
         want = bfs(rows)
         block = ('\n'.join(rows) + '\n').encode()
         got = [src(block)]
-        for shift in (0, 3, 4, 5, 6, 7, 30):          # force mode switches via the threshold
-            got.append(solve_with(block, shift))
+        for knobs in KNOBS:
+            got.append(solve_with(block, knobs))
         if any(x != want for x in got):
             bad += 1
             print('MISMATCH', want, got, rows)
@@ -60,13 +60,28 @@ def main():
     sys.exit(1 if bad else 0)
 
 
-def solve_with(block, shift):
-    """Run solve with `hi = n >> shift`-style thresholds patched in."""
-    import types
-    code = entry.solve.__code__
-    consts = tuple(shift if c == 11 else c for c in code.co_consts)
-    f = types.FunctionType(code.replace(co_consts=consts), entry.solve.__globals__)
-    return f(block)
+# cost-model settings that force each mode, and switching between them, on
+# small grids; STEP_MIN=1 makes the bitset window rebase every few levels
+KNOBS = [
+    dict(BIT_FIX=1e9),                                   # frontier sets only
+    dict(BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9),         # bitsets only
+    dict(BIT_FIX=0, BIT_BIT=1e-12, SET_FIX=1e9, STEP_MIN=1),
+    dict(BIT_FIX=0.1, BIT_BIT=0.01, HYST=1.0, STEP_MIN=1),   # flips often
+    dict(BIT_FIX=0.3, BIT_BIT=0.003, HYST=1.0, STEP_MIN=1),
+    dict(SET_CELL=2.0, HYST=1.0, STEP_MIN=1),
+]
+
+
+def solve_with(block, knobs):
+    """Run solve with some module constants patched in."""
+    old = {k: getattr(entry, k) for k in knobs}
+    try:
+        for k, v in knobs.items():
+            setattr(entry, k, v)
+        return entry.solve(block)
+    finally:
+        for k, v in old.items():
+            setattr(entry, k, v)
 
 
 if __name__ == '__main__':
