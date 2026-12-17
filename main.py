@@ -349,18 +349,31 @@ def solve(block):
             # the open map's window must hold every bit this batch can reach
             if ba + reach + w > ta:
                 oa, ta = grid.window(ba, ba + reach + slack + reach * WIN_GROW)
-            for _ in range(nlev):
-                nb = ((a << h) | (a >> h) | (a << w) | (a >> w)) & oa
-                nxt = nb ^ (nb & p)
-                if not nxt:
-                    return -1
-                if nxt & bal:
-                    return da + db + 1
-                p = a
-                a = nxt
-                da += 1
-                if a & low_guard:          # next a >> w would leave the window
-                    break
+            if bal:
+                for _ in range(nlev):
+                    nb = ((a << h) | (a >> h) | (a << w) | (a >> w)) & oa
+                    nxt = nb ^ (nb & p)
+                    if not nxt:
+                        return -1
+                    if nxt & bal:
+                        return da + db + 1
+                    p = a
+                    a = nxt
+                    da += 1
+                    if a & low_guard:      # next a >> w would leave the window
+                        break
+            else:
+                # B is out of reach this batch: no meeting test
+                for _ in range(nlev):
+                    nb = ((a << h) | (a >> h) | (a << w) | (a >> w)) & oa
+                    nxt = nb ^ (nb & p)
+                    if not nxt:
+                        return -1
+                    p = a
+                    a = nxt
+                    da += 1
+                    if a & low_guard:
+                        break
             if a & low_guard and ba:
                 # lower the base by a step, or a share of a wide span
                 s = (a.bit_length() >> DOWN_SHIFT) * 8
