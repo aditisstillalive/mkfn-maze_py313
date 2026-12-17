@@ -8,14 +8,18 @@ Python bytecode beyond one set comprehension):
   Each side keeps only (layer, previous layer). The first time a new layer
   of one side meets the other side's current layer, the two depths add up
   to the shortest path; an empty layer means E cannot be reached.
-* Two representations per side, chosen every level from a cost model:
+* Two representations per side, chosen from a measured cost model:
   - frontier: a set of cell numbers checked against a bytes map of open
-    cells, ~0.45 us a cell: wins for a few cells (corridors, perfect mazes);
+    cells, ~0.45 us a cell: wins for a few cells (corridors, perfect mazes).
+    A layer of one cell with one way on is a one-cell corridor: it jumps
+    to the corridor's next turn or branch in one step (bytes.find/rfind
+    and strided slices of the open map), however long the corridor is;
   - window bitset: the layer as a Python int over the bits [base, ...) of
-    the grid, one bit a cell, a level being 4 shifts and 3 masks, ~0.2 ns a
+    the grid, one bit a cell, a level being 4 shifts and 3 masks, ~0.3 ns a
     bit of the layer's span: wins for wide layers (open grids, random
-    walls) and for short spans (a corridor a few cells wide). The base
-    follows the layer in steps of D bits; `O >> base` is cached per base.
+    walls) and for short spans (a corridor a few cells wide). Levels run in
+    batches; the base follows the layer, and the open map's matching window
+    is one int.from_bytes over a slice of the map packed into bytes.
 * Layout: a maze block keeps its LF line ends, so it is a grid of stride C+1
   whose LF column stops a move from wrapping; one zero row above and below
   keeps every neighbour inside the map. A maze wider than tall is transposed
@@ -37,6 +41,8 @@ STEP_MIN = 256                         # smallest window step, in bits
 CHECK_MASK = 7                         # sets -> bits test every 8th level
 BATCH, BATCH_COST = 16, 4.0            # bitset levels a batch, when a level is cheap
 JUMP_MEET = 16                         # corridor jumps only against a layer this small
+WIN_GROW = 1                           # a refreshed window holds this many spans more
+DOWN_SHIFT = 5                         # lower a base by span/2**(DOWN_SHIFT-3) at least
 
 
 def transpose(block, w):
@@ -44,20 +50,24 @@ def transpose(block, w):
 
 
 class Grid:
-    """The open map as bits, with `O >> base` cached per window base."""
+    """The open map as bits, packed big-endian into bytes, so that the window
+    of bits [base, top) of it is one int.from_bytes over a slice (bases and
+    tops are whole bytes): cost O(window), not O(grid)."""
 
     def __init__(self, g, w):
         self.n = len(g)
         self.w = w
-        self.step = max(2 * w, STEP_MIN)
-        self.bits = int(g.translate(TO_CHR), 2)
-        self.cache = {}
+        self.step = -(-max(2 * w, STEP_MIN) // 8) * 8
+        self.nb = nb = (self.n + 7) // 8
+        self.packed = int(g.translate(TO_CHR), 2).to_bytes(nb, 'big')
 
-    def shifted(self, base):
-        x = self.cache.get(base)
-        if x is None:
-            x = self.cache[base] = self.bits >> base
-        return x
+    def window(self, base, top):
+        """(bits >> base) & ((1 << (top' - base)) - 1), top' = top rounded up
+        to a whole byte; returns (that int, top')."""
+        hi = -(-top // 8)
+        if hi > self.nb:
+            hi = self.nb
+        return int.from_bytes(self.packed[self.nb - hi:self.nb - base // 8], 'big'), hi * 8
 
     def base_for(self, lowpos):
         b = (lowpos - self.w - 1) // self.step * self.step
@@ -144,7 +154,8 @@ def solve(block):
     n = len(g)
     ip = n - 1                       # cell v <-> bit position ip - v
     # side A / side B: mode (True = bits), layer, previous layer, depth,
-    # base (bits mode), O >> base (bits mode), cost of its next level
+    # base (bits mode), the open map's bits [base, top) and that top (bits
+    # mode), cost of its next level
     ma = mb = False
     ca = {block.find(b'S') + w}
     cb = {block.find(b'E') + w}
@@ -153,6 +164,7 @@ def solve(block):
     da = db = 0
     ba = bb = 0
     oa = ob = 0
+    ta = tb = 0
     la = lb = SET_FIX + SET_CELL
     grid = None
     # smallest layer for which a bitset can beat the frontier at all
@@ -203,8 +215,8 @@ def solve(block):
             to_bits = True
         else:
             if la > lb:
-                ma, ca, pa, da, ba, oa, la, mb, cb, pb, db, bb, ob, lb = \
-                    mb, cb, pb, db, bb, ob, lb, ma, ca, pa, da, ba, oa, la
+                ma, ca, pa, da, ba, oa, ta, la, mb, cb, pb, db, bb, ob, tb, lb = \
+                    mb, cb, pb, db, bb, ob, tb, lb, ma, ca, pa, da, ba, oa, ta, la
             to_bits = False
         if not ma:
             # ---------------- frontier mode
@@ -232,12 +244,13 @@ def solve(block):
                     grid = Grid(g, w)
                     step = grid.step
                     low_guard = (1 << (w + 1)) - 1          # a >> w would drop these
-                    up_guard = (1 << (w + 1 + step)) - 1    # empty: raise the base
+                    up_guard = w + 1 + step                 # this many low bits empty: raise base
+                    slack = (BATCH + 2) * w + 2 * step      # window room above a layer
                 ma = True
                 ba = grid.base_for(ip - max(ca))
-                oa = grid.shifted(ba)
                 ca = grid.to_bits(ca, ba)
                 pa = grid.to_bits(pa, ba) if pa else 0
+                oa, ta = grid.window(ba, ba + ca.bit_length() + slack)
                 la = BIT_FIX + BIT_BIT * (ca.bit_length() + w)
         else:
             # ---------------- window bitset mode, a batch of levels at a time
@@ -256,6 +269,9 @@ def solve(block):
                 bal = grid.to_bits(cb, ba)
             else:
                 bal = 0
+            # the open map's window must hold every bit this batch can reach
+            if ba + reach + w > ta:
+                oa, ta = grid.window(ba, ba + reach + slack + reach * WIN_GROW)
             for _ in range(nlev):
                 nb = ((a << 1) | (a >> 1) | (a << w) | (a >> w)) & oa
                 nxt = nb ^ (nb & p)
@@ -269,19 +285,25 @@ def solve(block):
                 if a & low_guard:          # next a >> w would leave the window
                     break
             if a & low_guard and ba:
-                nbase = ba - step if ba > step else 0
+                # lower the base by a step, or a share of a wide span
+                s = (a.bit_length() >> DOWN_SHIFT) * 8
+                if s < step:
+                    s = step
+                nbase = ba - s if ba > s else 0
                 s = ba - nbase
                 a <<= s
                 p <<= s
                 ba = nbase
-                oa = grid.shifted(ba)
-            elif not a & up_guard:
+                oa, ta = grid.window(ba, ba + a.bit_length() + slack)
+            elif (nlev > 1 or not da & 7) and \
+                    not a & ((1 << (up_guard + (a.bit_length() >> 2))) - 1):
+                # raise the base only when it trims a good share of the span
                 low = (a & -a).bit_length() - 1
                 s = (ba + low - w - 1) // step * step - ba
                 a >>= s
                 p >>= s
                 ba += s
-                oa = grid.shifted(ba)
+                oa, ta = grid.window(ba, ba + a.bit_length() + slack)
             ca = a
             pa = p
             la = BIT_FIX + BIT_BIT * (a.bit_length() + w)
